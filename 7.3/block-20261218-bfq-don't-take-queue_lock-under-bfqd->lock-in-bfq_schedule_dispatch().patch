@@ -1,0 +1,73 @@
+From: Sasha Levin <sashal@kernel.org>
+To: Yu Kuai <yukuai@fygo.io>,
+	Jens Axboe <axboe@kernel.dk>
+Cc: Ming Lei <ming.lei@redhat.com>,
+	Muchun Song <muchun.song@linux.dev>,
+	linux-block@vger.kernel.org
+Subject: [PATCH] block, bfq: don't take queue_lock under bfqd->lock in bfq_schedule_dispatch()
+Date: Fri, 18 Dec 2026 11:47:33 -0500
+
+bfq_schedule_dispatch() is called with bfqd->lock held and calls
+blk_mq_run_hw_queues(). If the queue is quiesced while bfq still has
+requests queued, blk_mq_run_hw_queue() takes q->queue_lock to recheck
+the quiesce state. That inverts the q->queue_lock -> bfqd->lock order of
+blkcg_destroy_blkgs() -> bfq_pd_offline(). When bfq_pd_offline() itself
+gets there through bfq_bfqq_move(), the cgroup offline worker takes the
+q->queue_lock it already holds and hangs. Removing an io cgroup while a
+request-based dm device using bfq is suspended can do that:
+
+  WARNING: possible recursive locking detected
+  kworker/0:2/42 is trying to acquire lock:
+  (&q->queue_lock){-...}-{3:3}, at: blk_mq_run_hw_queue+0xa3/0x390
+  but task is already holding lock:
+  (&q->queue_lock){-...}-{3:3}, at: blkcg_unpin_online+0x121/0x1c0
+  blk_mq_run_hw_queues+0x21a/0x300
+  bfq_bfqq_move+0x2e8/0x3a0
+  bfq_pd_offline+0xfd/0x4c0
+
+Use blk_mq_delay_run_hw_queues() with no delay instead. It only queues
+the run work, which checks the quiesce state itself, and doesn't take
+q->queue_lock. Let it reset a pending run_work to no delay, as
+blk_mq_run_hw_queues() does, so bfq's kick isn't held back by the
+BLK_MQ_BUDGET_DELAY run that the dispatch path queues while bfq idles.
+No other caller passes a zero delay.
+
+Found with slockdep.
+
+Fixes: 6bda857bcbb8 ("block: fix ordering between checking QUEUE_FLAG_QUIESCED request adding")
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ block/bfq-iosched.c | 2 +-
+ block/blk-mq.c      | 5 +++--
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/block/bfq-iosched.c b/block/bfq-iosched.c
+index b21ddba30df16..de31c883605c4 100644
+--- a/block/bfq-iosched.c
++++ b/block/bfq-iosched.c
+@@ -470,7 +470,7 @@ void bfq_schedule_dispatch(struct bfq_data *bfqd)
+ 
+ 	if (bfqd->queued != 0) {
+ 		bfq_log(bfqd, "schedule dispatch");
+-		blk_mq_run_hw_queues(bfqd->queue, true);
++		blk_mq_delay_run_hw_queues(bfqd->queue, 0);
+ 	}
+ }
+ 
+diff --git a/block/blk-mq.c b/block/blk-mq.c
+index 54ccfc43c27c2..5e393b2f01995 100644
+--- a/block/blk-mq.c
++++ b/block/blk-mq.c
+@@ -2450,9 +2450,10 @@ void blk_mq_delay_run_hw_queues(struct request_queue *q, unsigned long msecs)
+ 		 * If there is already a run_work pending, leave the
+ 		 * pending delay untouched. Otherwise, a hctx can stall
+ 		 * if another hctx is re-delaying the other's work
+-		 * before the work executes.
++		 * before the work executes. A run without delay can't
++		 * extend a pending delay, so let it through.
+ 		 */
+-		if (delayed_work_pending(&hctx->run_work))
++		if (msecs && delayed_work_pending(&hctx->run_work))
+ 			continue;
+ 		/*
+ 		 * Dispatch from this hctx either if there's no hctx preferred
