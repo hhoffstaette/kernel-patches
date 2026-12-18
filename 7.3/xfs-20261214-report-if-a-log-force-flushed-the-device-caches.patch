@@ -1,0 +1,87 @@
+From: "Josef Bacik" <josef@bacik.io>
+To: "Carlos Maiolino" <cem@kernel.org>
+Cc: "Darrick J. Wong" <djwong@kernel.org>, "Christoph Hellwig" <hch@lst.de>,
+ "Dave Chinner" <dgc@kernel.org>, linux-xfs@vger.kernel.org,
+ linux-kernel@vger.kernel.org
+Subject: [PATCH v2 1/2] xfs: report if a log force flushed the device caches
+Date: Mon, 14 Dec 2026 10:06:51 -0500
+
+syncfs() has to flush the device caches unless its log force already did,
+but xfs_log_force() doesn't say.  Add _xfs_log_force(), which sets
+log_flushed in that case, and make xfs_log_force() a wrapper for it.  It's
+inline so that the tracepoints still show the caller.
+
+Like in xlog_force_lsn(), only set it if this call writes out the iclog
+itself.  An iclog that's already being written may have flushed the caches
+before the caller's data got there.
+
+No functional change.
+
+Suggested-by: Christoph Hellwig <hch@lst.de>
+Link: https://lore.kernel.org/all/20261214070829.GA8167@lst.de/
+Signed-off-by: Josef Bacik <josef@bacik.io>
+---
+ fs/xfs/xfs_log.c | 11 +++++++++--
+ fs/xfs/xfs_log.h | 10 +++++++++-
+ 2 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/fs/xfs/xfs_log.c b/fs/xfs/xfs_log.c
+index 74b324f915a18..0c762c55fd634 100644
+--- a/fs/xfs/xfs_log.c
++++ b/fs/xfs/xfs_log.c
+@@ -2879,11 +2879,16 @@ xlog_force_and_check_iclog(
+  *	4. a) the current iclog is active and has no other writers
+  *	   b) when we return from flushing out this iclog, it is still
+  *		not in the active nor dirty state.
++ *
++ * If this call submits an iclog itself, that write flushes the caches of all
++ * devices and we set the optional @log_flushed to true.  Otherwise it is left
++ * alone.  Only XFS_LOG_SYNC guarantees that the flush has completed.
+  */
+ int
+-xfs_log_force(
++_xfs_log_force(
+ 	struct xfs_mount	*mp,
+-	uint			flags)
++	uint			flags,
++	bool			*log_flushed)
+ {
+ 	struct xlog		*log = mp->m_log;
+ 	struct xlog_in_core	*iclog;
+@@ -2920,6 +2925,8 @@ xfs_log_force(
+ 			if (xlog_force_and_check_iclog(log, iclog, &completed))
+ 				goto out_error;
+ 
++			if (log_flushed)
++				*log_flushed = true;
+ 			if (completed)
+ 				goto out_unlock;
+ 		} else {
+diff --git a/fs/xfs/xfs_log.h b/fs/xfs/xfs_log.h
+index f715695e8fcb8..d4b130719cbe6 100644
+--- a/fs/xfs/xfs_log.h
++++ b/fs/xfs/xfs_log.h
+@@ -96,7 +96,7 @@ struct xfs_item_ops;
+ struct xfs_trans;
+ struct xlog;
+ 
+-int	  xfs_log_force(struct xfs_mount *mp, uint flags);
++int	  _xfs_log_force(struct xfs_mount *mp, uint flags, bool *log_flushed);
+ int	  xfs_log_force_seq(struct xfs_mount *mp, xfs_csn_t seq, uint flags,
+ 		int *log_forced);
+ int	  xfs_log_mount(struct xfs_mount	*mp,
+@@ -125,4 +125,12 @@ bool	xfs_log_check_lsn(struct xfs_mount *, xfs_lsn_t);
+ 
+ bool	  xlog_force_shutdown(struct xlog *log, uint32_t shutdown_flags);
+ 
++static inline int
++xfs_log_force(
++	struct xfs_mount	*mp,
++	uint			flags)
++{
++	return _xfs_log_force(mp, flags, NULL);
++}
++
+ #endif	/* __XFS_LOG_H__ */
+
+
