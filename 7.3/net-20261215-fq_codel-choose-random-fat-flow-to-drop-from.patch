@@ -1,0 +1,109 @@
+From: carina.deaconu@ens-lyon.fr
+To: netdev@vger.kernel.org
+Cc: thomas.begin@ens-lyon.fr, jhs@mojatatu.com, jiri@resnulli.us, davem@davemloft.net, edumazet@kernel.org, kuba@kernel.org, pabeni@redhat.com, willemb@google.com, horms@kernel.org
+Subject: [PATCH net-next v3] net/sched: fq_codel: choose random fat flow to drop from, if multiple are equal
+Date: Tue, 15 Dec 2026 17:57:28 +0100
+
+From: Andreea-Carina Deaconu <carina.deaconu@ens-lyon.fr>
+
+Original bias: When the FQ Codel queue capacity is reached and we proceed
+in fq_codel_drop() to drop packets from the "fat flow" (the flow with
+the biggest size), if there are two or more equal "fat flows", we always
+drop from the first flow found (the flow with the lowest index).
+
+Fix: When searching for the "fat flow", keep a candidate count and, if
+there is more than one candidate, choose a random one to drop from.
+
+Reported-by: Thomas Begin <thomas.begin@ens-lyon.fr>
+Reported-by: Andreea-Carina Deaconu <carina.deaconu@ens-lyon.fr>
+Signed-off-by: Andreea-Carina Deaconu <carina.deaconu@ens-lyon.fr>
+---
+Changes in v3:
+- Initialize drop_idx to 0 in case it is never assigned afterwards
+  (fixes warning reported by kernel test robot <lkp@intel.com>)
+- v2: https://lore.kernel.org/netdev/20261211181054.3255-1-carina.deaconu@ens-lyon.fr/
+
+Changes in v2:
+- Remember first_idx in the first pass and use it directly if ties<=1
+- Start the second pass from first_idx (only if ties>1)
+- Use get_random_u32_below(ties) instead of modulo
+- Improve variable names
+- v1: https://lore.kernel.org/netdev/7336ca91af4536c2a1a96ca60700a815@ens-lyon.fr/
+
+ net/sched/sch_fq_codel.c | 31 +++++++++++++++++++++++++------
+ 1 file changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/net/sched/sch_fq_codel.c b/net/sched/sch_fq_codel.c
+index e0fcda26ff62..b92ab9c7e319 100644
+--- a/net/sched/sch_fq_codel.c
++++ b/net/sched/sch_fq_codel.c
+@@ -13,6 +13,7 @@
+ #include <linux/in.h>
+ #include <linux/errno.h>
+ #include <linux/init.h>
++#include <linux/random.h>
+ #include <linux/skbuff.h>
+ #include <linux/slab.h>
+ #include <linux/vmalloc.h>
+@@ -139,9 +140,9 @@ static unsigned int fq_codel_drop(struct Qdisc *sch, unsigned int max_packets,
+ {
+ 	struct fq_codel_sched_data *q = qdisc_priv(sch);
+ 	struct sk_buff *skb;
+-	unsigned int maxbacklog = 0, idx = 0, i, len;
+ 	struct fq_codel_flow *flow;
+-	unsigned int threshold;
++	unsigned int maxbacklog = 0, first_idx = 0, ties = 0, pos = 0;
++	unsigned int drop_idx = 0, threshold, pick, len, i;
+ 	unsigned int mem = 0;
+ 
+ 	/* Queue is full! Find the fat flow and drop packet(s) from it.
+@@ -154,14 +155,32 @@ static unsigned int fq_codel_drop(struct Qdisc *sch, unsigned int max_packets,
+ 	for (i = 0; i < q->flows_cnt; i++) {
+ 		if (q->backlogs[i] > maxbacklog) {
+ 			maxbacklog = q->backlogs[i];
+-			idx = i;
++			first_idx = i;
++			ties = 1;
++		} else if (maxbacklog > 0 && q->backlogs[i] == maxbacklog) {
++			ties++;
++		}
++	}
++
++	if (ties <= 1) {
++		drop_idx = first_idx;
++	} else {
++		pick = get_random_u32_below(ties);
++		for (i = first_idx; i < q->flows_cnt; i++) {
++			if (q->backlogs[i] == maxbacklog) {
++				if (pos == pick) {
++					drop_idx = i;
++					break;
++				}
++				pos++;
++			}
+ 		}
+ 	}
+ 
+ 	/* Our goal is to drop half of this fat flow backlog */
+ 	threshold = maxbacklog >> 1;
+ 
+-	flow = &q->flows[idx];
++	flow = &q->flows[drop_idx];
+ 	len = 0;
+ 	i = 0;
+ 	do {
+@@ -174,12 +193,12 @@ static unsigned int fq_codel_drop(struct Qdisc *sch, unsigned int max_packets,
+ 
+ 	/* Tell codel to increase its signal strength also */
+ 	WRITE_ONCE(flow->cvars.count, flow->cvars.count + i);
+-	WRITE_ONCE(q->backlogs[idx], q->backlogs[idx] - len);
++	WRITE_ONCE(q->backlogs[drop_idx], q->backlogs[drop_idx] - len);
+ 	q->memory_usage -= mem;
+ 	__qdisc_qstats_drop(sch, i);
+ 	qstats_backlog_sub(sch, len);
+ 	WRITE_ONCE(sch->q.qlen, sch->q.qlen - i);
+-	return idx;
++	return drop_idx;
+ }
+ 
+ static int fq_codel_enqueue(struct sk_buff *skb, struct Qdisc *sch,
