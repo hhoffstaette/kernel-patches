@@ -1,0 +1,82 @@
+From: "Josef Bacik" <josef@bacik.io>
+To: "Carlos Maiolino" <cem@kernel.org>
+Cc: "Darrick J. Wong" <djwong@kernel.org>, "Christoph Hellwig" <hch@lst.de>,
+ "Dave Chinner" <dgc@kernel.org>, linux-xfs@vger.kernel.org,
+ linux-kernel@vger.kernel.org
+Subject: [PATCH v2 2/2] xfs: flush device caches in syncfs to avoid data loss
+Date: Mon, 14 Dec 2026 10:06:53 -0500
+
+xfs_fs_sync_fs() only forces the log, which flushes nothing if there's
+nothing to write to it.  That's the case for an in-place overwrite whose
+timestamp update has already been committed, by an fsync() of another file
+for example.  syncfs() then writes the data, but leaves it in the disk
+cache, so a power failure can lose it.
+
+Fix by flushing the data and RT devices if the log force didn't.  Don't do
+that on a frozen file system.  The freeze has already done it, and if
+device-mapper has suspended the device, sync() would block.
+
+Signed-off-by: Josef Bacik <josef@bacik.io>
+---
+ fs/xfs/xfs_super.c | 32 +++++++++++++++++++++++++++++++-
+ 1 file changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/fs/xfs/xfs_super.c b/fs/xfs/xfs_super.c
+index bdab50bce3c9d..8e84f2dfa2307 100644
+--- a/fs/xfs/xfs_super.c
++++ b/fs/xfs/xfs_super.c
+@@ -855,12 +855,28 @@ xfs_mount_free(
+ 	kfree(mp);
+ }
+ 
++/* Flush the write caches of the devices that can hold file data. */
++static int
++xfs_flush_data_devices(
++	struct xfs_mount	*mp)
++{
++	int			error;
++
++	error = blkdev_issue_flush(mp->m_ddev_targp->bt_bdev);
++	if (error)
++		return error;
++	if (mp->m_rtdev_targp && mp->m_rtdev_targp != mp->m_ddev_targp)
++		return blkdev_issue_flush(mp->m_rtdev_targp->bt_bdev);
++	return 0;
++}
++
+ STATIC int
+ xfs_fs_sync_fs(
+ 	struct super_block	*sb,
+ 	int			wait)
+ {
+ 	struct xfs_mount	*mp = XFS_M(sb);
++	bool			log_flushed = false;
+ 	int			error;
+ 
+ 	trace_xfs_fs_sync_fs(mp, __return_address);
+@@ -871,10 +887,24 @@ xfs_fs_sync_fs(
+ 	if (!wait)
+ 		return 0;
+ 
+-	error = xfs_log_force(mp, XFS_LOG_SYNC);
++	error = _xfs_log_force(mp, XFS_LOG_SYNC, &log_flushed);
+ 	if (error)
+ 		return error;
+ 
++	/*
++	 * Flush the device caches if the log force didn't.  They can hold file
++	 * data even if the log had nothing to write, because writing back an
++	 * in-place overwrite doesn't dirty the log.
++	 *
++	 * Skip this once the filesystem is frozen.  The freeze has flushed
++	 * everything, and the devices may have been suspended since.
++	 */
++	if (!log_flushed && sb->s_writers.frozen != SB_FREEZE_COMPLETE) {
++		error = xfs_flush_data_devices(mp);
++		if (error)
++			return error;
++	}
++
+ 	/*
+ 	 * If we are called with page faults frozen out, it means we are about
+ 	 * to freeze the transaction subsystem. Take the opportunity to shut
