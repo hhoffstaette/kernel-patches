@@ -1,0 +1,49 @@
+From: fdmanana@kernel.org
+To: linux-btrfs@vger.kernel.org
+Subject: [PATCH] btrfs: fix use-after-free in btrfs_remove_free_space()
+Date: Sat, 19 Dec 2026 16:50:17 +0000
+
+From: Filipe Manana <fdmanana@suse.com>
+
+When removing a range from the middle of a non-bitmap (extent) free space
+entry, btrfs_remove_free_space() shrinks the existing entry to the prefix,
+re-links it into the free space cache with link_free_space(), and then
+drops ctl->tree_lock before calling __btrfs_add_free_space() to add the
+range for the suffix. However we pass info->trim_state as the last
+argument to __btrfs_add_free_space(), and since we have released the lock
+ctl->tree_lock, 'info' may have been freed by a concurrent task doing an
+allocation, resulting in a use-after-tree.
+
+Fix this by saving info->trim_state in a local variable before releasing
+the ctl->tree_lock lock and then pass that as the argument to
+__btrfs_add_free_space().
+
+Fixes: a7ccb2558524 ("btrfs: keep track of which extents have been discarded")
+Reported-by: Yifan Deng <cucdylandeng@gmail.com>
+Link: https://lore.kernel.org/linux-btrfs/20261219061416.3847724-1-cucdylandeng@gmail.com/
+Signed-off-by: Filipe Manana <fdmanana@suse.com>
+---
+ fs/btrfs/free-space-cache.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/fs/btrfs/free-space-cache.c b/fs/btrfs/free-space-cache.c
+index 4f2954234fc4..a569566f117a 100644
+--- a/fs/btrfs/free-space-cache.c
++++ b/fs/btrfs/free-space-cache.c
+@@ -1635,6 +1635,7 @@ int btrfs_remove_free_space(struct btrfs_block_group *block_group,
+ 			goto again;
+ 		} else {
+ 			u64 old_end = info->bytes + info->offset;
++			enum btrfs_trim_state trim_state = info->trim_state;
+ 
+ 			info->bytes = offset - info->offset;
+ 			ret = link_free_space(ctl, info);
+@@ -1656,7 +1657,7 @@ int btrfs_remove_free_space(struct btrfs_block_group *block_group,
+ 			ret = __btrfs_add_free_space(block_group,
+ 						     offset + bytes,
+ 						     old_end - (offset + bytes),
+-						     info->trim_state);
++						     trim_state);
+ 			WARN_ON(ret);
+ 			return ret;
+ 		}
